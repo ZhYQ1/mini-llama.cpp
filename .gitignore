@@ -1,0 +1,18 @@
+build*/
+.cache/
+.DS_Store
+compile_commands.json
+__pycache__/
+*.pyc
+*.dSYM/
+.claude/settings.local.json
+
+# local resume drafts, not part of the project
+mini-llama-resume.md
+mini-llama-resume-final.md
+mini-llama-cpp-resume.md
+resume*.md
+
+# large model weights are downloaded, not committed
+# (models/tiny/* stays committed: it is the built-in test model)
+models/chat/*.gguf
