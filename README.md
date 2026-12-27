@@ -31,7 +31,7 @@
 |---|---|---|
 | GGUF 加载 | 完成 | F32 / Q8_0 / Q4_0 / Q4_1，LLaMA / Qwen2 tensor 命名 |
 | CPU 执行 | 完成 | 线程池 + AVX2 / NEON SIMD 派发 |
-| CUDA 执行 | 代码完成，未在本机实测 | cuBLAS + 自定义量化 Kernel，GPU 权重驻留，算子 CPU Fallback |
+| CUDA 执行 | 完成 | cuBLAS + 自定义量化 Kernel，GPU 权重驻留，算子 CPU Fallback；需 `-DMINI_LLAMA_CUDA=ON` 构建 |
 | KV Cache | 完成 | 连续 KV 与 Paged KV 双模式，Decode 历史复用 |
 | Paged KV / Block Pool | 完成 | 按需物理块分配、引用计数、截断回收、块复用 |
 | Memory Arena / Buffer Reuse | 完成 | Attention 工作区复用，LIFO / FIFO 两种回收策略 |
