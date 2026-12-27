@@ -4,6 +4,7 @@
 #include "mini_llama/metrics.h"
 
 #include <cmath>
+#include <iomanip>
 #include <sstream>
 
 namespace mini_llama {
@@ -63,7 +64,6 @@ void FillPerformanceIndicator(PerformanceIndicator& ind,
                               const BenchmarkResult& bench,
                               const ResourceMetrics& res) {
   double total_ms = bench.prefill_ms + bench.decode_ms;
-  double j = total_ms > 0.0 ? total_ms / bench.n_generated_tokens : 0.0;
 
   ind.prefill_tokens_per_sec =
       (bench.n_prompt_tokens > 0 ? std::to_string(bench.n_prompt_tokens *
@@ -73,7 +73,17 @@ void FillPerformanceIndicator(PerformanceIndicator& ind,
   ind.model_weight_mb = std::to_string(BytesToMb(res.weight_bytes));
   ind.peak_memory_mb = std::to_string(BytesToMb(res.peak_memory_bytes));
   ind.quantized_reduction_pct = std::to_string(res.quantized_reduction_pct);
-  ind.j_per_token = std::to_string(j);
+  // Energy per generated token: power (mW) x elapsed (ms) -> joule, divided by
+  // the number of generated tokens. Reported only when power was measured.
+  if (res.power_measured && bench.n_generated_tokens > 0 && total_ms > 0.0) {
+    const double energy_j = res.power_mw * 1e-3 * (total_ms / 1000.0);
+    std::ostringstream jtok;
+    jtok << std::fixed << std::setprecision(6)
+         << energy_j / static_cast<double>(bench.n_generated_tokens);
+    ind.j_per_token = jtok.str();
+  } else {
+    ind.j_per_token = "n/a";
+  }
   ind.power_mw = std::to_string(res.power_mw);
   ind.power_measured = res.power_measured ? "yes" : "no";
 }

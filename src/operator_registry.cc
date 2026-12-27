@@ -7,6 +7,8 @@
 #include <stdexcept>
 #include <utility>
 
+#include "mini_llama/ops.h"
+
 namespace mini_llama {
 
 OperatorRegistry& OperatorRegistry::Instance() {
@@ -41,6 +43,11 @@ std::vector<std::string> OperatorRegistry::ListOps() const {
   }
   return names;
 }
+
+namespace {
+// Matches MiniLlamaConfig::rms_norm_eps for the models this engine targets.
+constexpr float kDefaultRmsNormEps = 1e-6f;
+}  // namespace
 
 void OperatorRegistry::RegisterBuiltinOps() {
   RegisterOp(OpMeta{
@@ -106,6 +113,54 @@ void OperatorRegistry::RegisterBuiltinOps() {
       {"f32", "f16"},
       {"cpu", "cuda", "device"},
   });
+
+  // CPU executors. Only ops that are expressible as pure tensor->tensor calls
+  // are registered here: `rope` needs a position and `argmax` returns a scalar,
+  // so they stay metadata-only until they get dedicated executor interfaces.
+  RegisterExecutor("matmul", [](const std::string&, const std::vector<Tensor>& in) {
+    if (in.size() != 2) {
+      throw std::runtime_error("matmul expects 2 inputs");
+    }
+    return std::vector<Tensor>{Matmul(in[0], in[1])};
+  });
+  RegisterExecutor("linear", [](const std::string&, const std::vector<Tensor>& in) {
+    if (in.size() != 2) {
+      throw std::runtime_error("linear expects 2 inputs (x, f32 weight)");
+    }
+    return std::vector<Tensor>{Linear(in[0], in[1])};
+  });
+  RegisterExecutor("rmsnorm", [](const std::string&, const std::vector<Tensor>& in) {
+    if (in.size() != 2) {
+      throw std::runtime_error("rmsnorm expects 2 inputs (x, weight)");
+    }
+    return std::vector<Tensor>{RmsNorm(in[0], in[1], kDefaultRmsNormEps)};
+  });
+  RegisterExecutor("softmax", [](const std::string&, const std::vector<Tensor>& in) {
+    if (in.size() != 1) {
+      throw std::runtime_error("softmax expects 1 input");
+    }
+    return std::vector<Tensor>{Softmax(in[0])};
+  });
+  RegisterExecutor("silu", [](const std::string&, const std::vector<Tensor>& in) {
+    if (in.size() != 1) {
+      throw std::runtime_error("silu expects 1 input");
+    }
+    return std::vector<Tensor>{Silu(in[0])};
+  });
+  RegisterExecutor("swiglu", [](const std::string&, const std::vector<Tensor>& in) {
+    if (in.size() != 2) {
+      throw std::runtime_error("swiglu expects 2 inputs (gate, up)");
+    }
+    return std::vector<Tensor>{SwiGlu(in[0], in[1])};
+  });
+  RegisterExecutor("elementwise_mul",
+                   [](const std::string&, const std::vector<Tensor>& in) {
+                     if (in.size() != 2) {
+                       throw std::runtime_error(
+                           "elementwise_mul expects 2 inputs");
+                     }
+                     return std::vector<Tensor>{ElementwiseMul(in[0], in[1])};
+                   });
 }
 
 void OperatorRegistry::RegisterExecutor(const std::string& name,

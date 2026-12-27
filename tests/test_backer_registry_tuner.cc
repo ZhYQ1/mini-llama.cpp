@@ -4,6 +4,8 @@
 #include "tests/test_main.h"
 #include "tests/test_names.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -13,6 +15,7 @@
 #include "mini_llama/hardware_profile.h"
 #include "mini_llama/operator_registry.h"
 #include "mini_llama/operator_tuner.h"
+#include "mini_llama/ops.h"
 #include "mini_llama/tensor.h"
 #include "mini_llama/thread_pool.h"
 
@@ -27,12 +30,8 @@ using mini_llama::OperatorRegistry;
 using mini_llama::OperatorTuner;
 using mini_llama::WorkloadProfile;
 
-#define TEST_BACKER_REGISTRY()                               \
-  ::mini_llama::OperatorRegistry::Instance().RegisterBuiltinOps(); \
-  ::mini_llama::OperatorRegistry::Instance().RegisterExecutor( \
-      "matmul", [](const std::string& op, const std::vector<::mini_llama::Tensor>& in) { \
-        return std::vector<::mini_llama::Tensor>{in[0], in[1]};       \
-      });
+#define TEST_BACKER_REGISTRY() \
+  ::mini_llama::OperatorRegistry::Instance().RegisterBuiltinOps();
 
 TEST("operator_registry_builtin_ops", () {
   TEST_BACKER_REGISTRY();
@@ -71,6 +70,7 @@ TEST("operator_registry_has_executor", () {
 });
 
 TEST("cpu_backer_can_run_builtin_ops", () {
+  TEST_BACKER_REGISTRY();
   CpuBacker cpu;
   MINI_LLAMA_ASSERT_TRUE(cpu.CanRunOp("matmul"));
   MINI_LLAMA_ASSERT_TRUE(cpu.CanRunOp("rmsnorm"));
@@ -78,6 +78,39 @@ TEST("cpu_backer_can_run_builtin_ops", () {
   MINI_LLAMA_ASSERT_FALSE(cpu.CanRunOp("no-such-op"));
   MINI_LLAMA_ASSERT_EQ(cpu.kind(), mini_llama::BackerKind::kCpu);
   MINI_LLAMA_ASSERT_EQ(cpu.capability().kind, mini_llama::BackerKind::kCpu);
+});
+
+TEST("cpu_backer_executes_real_rmsnorm", () {
+  TEST_BACKER_REGISTRY();
+  mini_llama::Tensor x({64}, 0.5f);
+  mini_llama::Tensor w({64}, 1.0f);
+  CpuBacker cpu;
+
+  mini_llama::Tensor out;
+  MINI_LLAMA_ASSERT_TRUE(cpu.RunOp("rmsnorm", {x, w}, out));
+
+  const auto expected = mini_llama::RmsNorm(x, w, 1e-6f);
+  MINI_LLAMA_ASSERT_EQ(out.size(), expected.size());
+  double max_diff = 0.0;
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    max_diff = std::max(max_diff,
+                        std::fabs(static_cast<double>(out.data[i]) -
+                                  static_cast<double>(expected.data[i])));
+  }
+  MINI_LLAMA_ASSERT_TRUE(max_diff < 1e-6);
+
+  // Full dispatch path: backer -> registry lookup -> executor.
+  constexpr int kIters = 2000;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < kIters; ++i) {
+    mini_llama::Tensor sink;
+    cpu.RunOp("rmsnorm", {x, w}, sink);
+  }
+  const auto t1 = std::chrono::steady_clock::now();
+  const double per_call_us =
+      std::chrono::duration<double, std::micro>(t1 - t0).count() / kIters;
+  std::printf("[measure] cpu backer dispatch rmsnorm(64): %.2f us/call\n",
+              per_call_us);
 });
 
 TEST("cpu_backer_run_op_dispatch", () {

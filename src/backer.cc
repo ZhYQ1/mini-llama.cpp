@@ -129,6 +129,9 @@ std::shared_ptr<const Backer> SelectBacker(
   std::vector<std::shared_ptr<const Backer>> candidates;
   for (const auto& b : backers) {
     if (auto* cuda = dynamic_cast<const CudaBacker*>(b.get())) {
+      if (!cuda->IsBuilt()) {
+        continue;  // CUDA backend not compiled in: cannot execute kernels
+      }
       if (cuda->capability().device_resident_allowed &&
           cuda->capability().profile.accelerator_memory_bytes > 0 &&
           cuda->capability().profile.accelerator_memory_bytes >

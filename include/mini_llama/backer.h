@@ -82,6 +82,10 @@ class CudaBacker : public Backer {
   bool RunOp(const std::string& op, const std::vector<Tensor>& inputs,
              Tensor& outputs) const override;
 
+  // True when this build actually contains the CUDA backend, i.e. when the
+  // backer can execute kernels instead of only reporting capability.
+  bool IsBuilt() const { return cuda_built_; }
+
  private:
   bool cuda_built_ = false;
 };

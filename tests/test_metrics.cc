@@ -51,13 +51,14 @@ TEST("metrics_fill_performance_indicator", () {
 
   PerformanceIndicator ind;
   FillPerformanceIndicator(ind, bench, res);
-  MINI_LLAMA_ASSERT_EQ(ind.j_per_token, "4.6875", "j/token from timing");
+  // 3.5 mW over 150 ms = 5.25e-4 J total, / 32 tokens = 1.640625e-5 J/token.
+  MINI_LLAMA_ASSERT_EQ(ind.j_per_token, "0.000016", "j/token from power");
   MINI_LLAMA_ASSERT_EQ(ind.model_weight_mb, "512", "weight mb");
   MINI_LLAMA_ASSERT_EQ(ind.peak_memory_mb, "256", "peak mb");
   MINI_LLAMA_ASSERT_EQ(ind.quantized_reduction_pct, "50", "q reduction %");
   MINI_LLAMA_ASSERT_EQ(ind.power_measured, "yes", "power measured");
   auto row = mini_llama::FormatPerformanceRow(ind);
-  MINI_LLAMA_ASSERT_TRUE(row.find("j/token") != std::string::npos,
+  MINI_LLAMA_ASSERT_TRUE(row.find("J/token") != std::string::npos,
                          "row has J/token");
   MINI_LLAMA_ASSERT_TRUE(row.find("peak") != std::string::npos,
                          "row has peak memory");

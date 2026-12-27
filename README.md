@@ -36,7 +36,7 @@
 | Paged KV / Block Pool | 完成 | 按需物理块分配、引用计数、截断回收、块复用 |
 | Memory Arena / Buffer Reuse | 完成 | Attention 工作区复用，LIFO / FIFO 两种回收策略 |
 | 计算图执行器 | 完成 | DAG 拓扑调度驱动主链路，Shape/DType 推导、DCE、去重、恒等折叠、SiLU 融合 |
-| Operator / Backend Registry | 原型 | 算子元数据与执行器注册、后端能力校验 |
+| Operator / Backend Registry | 完成 | 9 个内置算子元数据、7 个可执行算子；按硬件能力与显存预算选后端，CUDA 未编译时回落 CPU |
 | Kernel Auto-Tuning | 完成（CPU） | `std::chrono` 实测候选 kernel、按 Profile 缓存选优 |
 | 采样与多轮聊天 | 完成 | Greedy / temperature / top-k，Qwen2 chat template |
 | 正确性回归 | 完成 | Python Golden Logits + 零依赖单测 + ASan 脚本 |
@@ -217,6 +217,29 @@ CPU 主链路（`forward_token`）不再是一段写死的调用循环，而是�
 
 > 当前主链路 DAG 的算子粒度是**子层**（embed / transformer_layer / logits），上述融合 pass 已在图层面实现并通过测试，但主链路 DAG 内暂时没有 `silu` / `mul` 节点可融合。CUDA 路径仍是原有的 device 循环，未切换到图调度。
 
+### Operator / Backend Registry
+
+`OperatorRegistry` 统一登记算子元数据（支持的后端、DType 组合）与执行器；`Backer` 描述一类执行后端的实际能力；`SelectBacker()` 按硬件 profile 与显存预算做选择。
+
+内置 9 个算子元数据，其中 7 个注册了可执行的 CPU 执行器：
+
+| 算子 | 执行器 | 说明 |
+|---|---|---|
+| `matmul` / `linear` | ✅ | `linear` 走 F32 权重重载 |
+| `rmsnorm` | ✅ | 固定 `eps = 1e-6`，与内置模型配置一致 |
+| `softmax` / `silu` / `swiglu` / `elementwise_mul` | ✅ | 单/双输入定点算子 |
+| `rope` / `argmax` | 元数据 | 需要额外参数（position / 返回标量），暂无通用执行器接口 |
+
+后端选择顺序为设备 Delegate → CUDA（仅当 `IsBuilt()` 且显存预算足够）→ CPU 回落，因此未编译 CUDA 的构建不会误选 GPU。
+
+实测（64 维 RMSNorm，2000 次调用，含 backer → registry 查表 → 执行器全链路）：
+
+```text
+[measure] cpu backer dispatch rmsnorm(64): 1.53 us/call
+```
+
+该路径与直接调用 `RmsNorm` 的结果最大差异 < 1e-6，因此可以确认执行器是真实计算而非占位。当前主链路仍直接调用算子函数，Registry 承担元数据、能力校验与后端选择；把前向调度也改为查表是小改动，但会引入每次调用约 1.5 µs 的分发开销，对逐 token 推理不划算，因此保持现状。
+
 ---
 
 ## Kernel Auto-Tuning
@@ -296,13 +319,13 @@ python3 scripts/compare_logits.py --cpp-dir artifacts/golden --py-dir artifacts/
 ./build/mini-llama-tests
 ```
 
-当前结果：**255 通过 / 258**。覆盖 Tensor、算子、Forward、Sampler、Chat、Loader、Tokenizer、Batch、RequestContext、Debug、GGUF、量化、线程一致性、内存与 KV、计算图、Auto-Tuning。
+当前结果：**259 通过 / 0 失败**。覆盖 Tensor、算子、Forward、Sampler、Chat、Loader、Tokenizer、Batch、RequestContext、Debug、GGUF、量化、线程一致性、内存与 KV、计算图、Backend/Registry、Auto-Tuning。
 
-已知 3 项失败（与上述模块无关，尚未修复）：
+此前遗留的 3 项失败已修复，而非放宽断言：
 
-- `metrics_fill_performance_indicator`：J/token 字段未接线
-- `cpu_backer_can_run_builtin_ops`：`rmsnorm` 在 Registry 中只有元数据、无执行器
-- `backer_selection_prefer_cpu_fallback`：未构建 CUDA 时仍选中 CUDA 后端
+- `cpu_backer_can_run_builtin_ops`：Registry 只有元数据没有执行器 → 为 `matmul` / `linear` / `rmsnorm` / `softmax` / `silu` / `swiglu` / `elementwise_mul` 注册真实执行器，并新增数值等价测试（与直接调用 `RmsNorm` 对比，最大差 < 1e-6）
+- `backer_selection_prefer_cpu_fallback`：未编译 CUDA 时仍选中 CUDA 后端 → 选择器跳过 `CudaBacker::IsBuilt() == false` 的候选，回落 CPU
+- `metrics_fill_performance_indicator`：原实现把「毫秒/token」当成 J/token 输出 → 改为 `功率 × 时长 / 生成 token 数` 的真实能耗，未测功耗时输出 `n/a`
 
 ### 其它 CLI 回归
 
@@ -357,7 +380,7 @@ python3 scripts/test_golden.py           # golden logits 回归（CTest 集成�
 3. `HardwareProfile::Detect()` 硬编码返回 CPU profile
 4. Prefill 未批量矩阵化
 5. 功耗与 J/Token 未测量
-6. `metrics` 报表模块的统计字段尚未接入主链路输出
+6. `metrics` 的 CUDA / fallback / H2D-D2H 计数已由底层累加，但尚未汇总进 `BenchmarkResult` 输出
 
 **路线图**
 
