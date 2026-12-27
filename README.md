@@ -21,6 +21,7 @@
 - [性能实测](#性能实测)
 - [已知限制与路线图](#已知限制与路线图)
 - [项目结构](#项目结构)
+- [与 llama.cpp 的差异与取舍](#与-llamacpp-的差异与取舍)
 - [与 llama.cpp simple.cpp 的对应](#与-llamacpp-simplecpp-的对应)
 
 ---
@@ -433,6 +434,39 @@ mini-llama.cpp/
   models/tiny/                     # 内置 tiny 模型（F32）
   models/chat/                     # GGUF demo 模型与 tokenizer
 ```
+
+---
+
+## 与 llama.cpp 的差异与取舍
+
+本项目不是 llama.cpp 的替代品，也没有与其做过同机对照基准。CPU 路径的吞吐与 llama.cpp 不在同一量级（缺少权重 mmap、批量 Prefill、AVX512 / f16 内核、NUMA 亲和等手段）。下面只列**设计上主动不同的地方**，以及这些差异带来的、可复现的结果。
+
+| 维度 | llama.cpp | 本项目 | 结果 |
+|---|---|---|---|
+| KV Cache | 默认按序列预分配连续 KV，配合 shift / 统一缓存策略 | 连续与 Paged 两种模式，Paged 为 CLI 默认，按块惰性分配 | 32 token 生成时 KV 实际占用 1.12 MiB（逻辑容量 768 MiB），降 99.85% |
+| 临时缓冲 | 图级 buffer 规划 + buffer reuse | Attention scores / probs 走 `MemoryArena`，RAII 归还，LIFO / FIFO 复用 | 单次运行复用 21,440 次，峰值 / 保留 / 复用次数均可观测 |
+| 图执行 | ggml cgraph + 后端调度器 | 自建 DAG + `GraphExecutor`，按节点绑定权重闭包 | 主链路真正走图调度，优化 pass 可单独测试 |
+| 算子选择 | 编译期派发为主，少量运行期选择 | `OperatorRegistry` 元数据 + 实测 Auto-Tuning | 候选 kernel 实测延迟表，按 `(op, profile)` 缓存选优 |
+| 量化格式 | 数十种（含全部 K-quants / IQ-quants） | F32 / Q8_0 / Q4_0 / Q4_1 | 覆盖窄，这是用可读性换来的代价 |
+| 代码规模 | 十万行级工程 | 单层目录、零第三方依赖、模块可单独阅读 | 适合学习与二次实验，不适合生产 |
+
+**本项目明确不如 llama.cpp 的地方**
+
+- 吞吐：CPU 路径为逐 token 串行前向，没有批量矩阵化 Prefill
+- 内存：不做权重 mmap，进程峰值私有提交 3373.4 MiB，同模型下 llama.cpp 通常低得多
+- 后端：CUDA 路径未在 GPU 上实测，且没有 Metal / Vulkan / 移动端支持
+- 健壮性：只覆盖单进程生成与聊天，没有长期服务的稳定性验证
+
+**可以复现的内部 A/B（不是与 llama.cpp 的对比）**
+
+| 对比项 | 基线（连续 KV） | 优化后（Paged KV） |
+|---|---|---|
+| KV 实际 payload（32 token） | 768 MiB | 1.12 MiB |
+| 进程峰值私有提交 | 4140.7 MiB | 3373.4 MiB |
+| Arena 复用次数 | 0 | 21,440 |
+| Decode 吞吐 | 1.12 tokens/s | 1.08 tokens/s |
+
+最后一行是这组取舍的关键：Paged KV 换的是内存，不是速度，Decode 中位数反而低约 3.6%。llama.cpp 优先吞吐，本项目优先在受限内存下的行为可解释与可观测。
 
 ---
 
