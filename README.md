@@ -1,44 +1,55 @@
 # mini-llama.cpp
 
-从零实现的 LLaMA-style 轻量级 LLM 推理引擎（C++17，可选 CUDA）。目标不是复刻 llama.cpp，而是把 **GGUF 加载 → Prefill / Decode → KV Cache → 量化执行 → 采样生成** 打通，并在其上验证三件事：
+从零实现的 LLaMA-style 轻量级 LLM 推理引擎（C++17，可选 CUDA）：加载 GGUF、执行 Prefill / Decode、管理 KV Cache、按量化格式做权重计算，最后采样生成。
+
+除了把推理链路打通，本项目重点验证了三个**与 llama.cpp 设计取舍不同**的方向，单独成章（见「与 llama.cpp 的核心差异」）：
 
 | 方向 | 解决的问题 | 本项目的答案 | 状态 |
 |---|---|---|---|
-| **DAG 执行体系** | 计算任务怎么组织和执行 | 自建 Operator Graph + GraphExecutor，CPU 主链路真正走图调度 | 已接入主链路；图粒度为子层 |
-| **Paged KV 与内存管理** | 内存怎么分配、复用、回收 | KVBlockPool 按需分配 + MemoryArena 复用临时缓冲 | 已接入主链路，有实测 A/B |
-| **Profile 驱动的 Auto-Tuning** | 同一算子选哪个 Kernel | OperatorRegistry + Backer + 实测计时选优 | CPU 路径完成；Shape 级与 CUDA 候选未做 |
-
-三者不是并列的功能点，而是同一个 Runtime 的三层：**图决定算什么，内存管理器决定放哪，注册表决定用谁算**。
-
-```
-        ┌─────────────── GraphExecutor ───────────────┐
-        │  topology order / node executors / passes   │
-        └───────┬──────────────────────────┬──────────┘
-                │                          │
-        ┌───────▼────────┐        ┌────────▼─────────┐
-        │ MemoryManager  │        │ OperatorRegistry │
-        │ Arena + PagedKV│        │ + Backer + Tuner │
-        └───────┬────────┘        └────────┬─────────┘
-                │                          │
-        ┌───────▼──────────────────────────▼─────────┐
-        │        CPU (thread pool + SIMD) / CUDA     │
-        └────────────────────────────────────────────┘
-```
+| DAG 执行体系 | 计算任务怎么组织和执行 | 自建 Operator Graph + GraphExecutor，CPU 主链路真正走图调度 | 已接入；粒度子层 |
+| Paged KV 与内存管理 | 内存怎么分配、复用、回收 | KVBlockPool 按需分配 + MemoryArena 复用 | 已接入，有实测 A/B |
+| Profile 驱动的 Auto-Tuning | 同一算子选哪个 Kernel | OperatorRegistry + Backer + 实测计时选优 | CPU 完成；Shape/CUDA 未做 |
 
 ---
 
 ## 目录
 
+- [特性总览](#特性总览)
 - [快速开始](#快速开始)
-- [一、DAG 执行体系](#一dag-执行体系)
-- [二、Paged KV 与内存管理](#二paged-kv-与内存管理)
-- [三、Profile 驱动的 Auto-Tuning](#三profile-驱动的-auto-tuning)
-- [三条主线如何串成 Runtime](#三条主线如何串成-runtime)
+- [推理链路](#推理链路)
+- [量化与 GGUF](#量化与-gguf)
+- [KV Cache 两种模式](#kv-cache-两种模式)
+- [聊天与会话](#聊天与会话)
+- [与 llama.cpp 的核心差异：三个方向](#与-llamacpp-的核心差异三个方向)
+  - [一、DAG 执行体系](#一dag-执行体系)
+  - [二、Paged KV 与内存管理](#二paged-kv-与内存管理)
+  - [三、Profile 驱动的 Auto-Tuning](#三profile-驱动的-auto-tuning)
+  - [三条主线如何串成 Runtime](#三条主线如何串成-runtime)
 - [正确性验证](#正确性验证)
 - [性能实测](#性能实测)
-- [与 llama.cpp 的差异与取舍](#与-llamacpp-的差异与取舍)
 - [已知限制与路线图](#已知限制与路线图)
 - [项目结构](#项目结构)
+- [License](#license)
+
+---
+
+## 特性总览
+
+| 能力 | 状态 | 说明 |
+|---|---|---|
+| GGUF 加载 | 完成 | 元数据、张量表、量化权重映射，含越界与尾部字节校验 |
+| CPU 执行 | 完成 | 线程池 + AVX2 / NEON SIMD 派发 |
+| CUDA 执行 | 完成 | cuBLAS + 自定义量化 Kernel，GPU 权重驻留；需 `-DMINI_LLAMA_CUDA=ON` |
+| 量化格式 | 完成 | F32 / Q8_0 / Q4_0 / Q4_1 |
+| 连续 KV Cache | 完成 | 作为 Paged 模式的对照基线 |
+| Paged KV Cache | 完成 | 按需物理块分配、引用计数、截断回收，CLI 默认 |
+| Memory Arena | 完成 | 临时 Tensor 复用，LIFO / FIFO 策略，峰值与复用次数可观测 |
+| DAG 计算图 | 完成 | Graph IR、拓扑校验、Shape 推导、4 个优化 Pass，接入 CPU 主链路 |
+| Operator / Backend Registry | 完成 | 9 个算子元数据、7 个可执行算子，按能力与预算选后端 |
+| Kernel Auto-Tuning | 完成 | 实测计时、中位数、按 profile 缓存选优（CPU 候选） |
+| 聊天与会话 | 完成 | 多轮上下文、前缀树记录、`/reset` `/exit` |
+| 正确性验证 | 完成 | Python Golden Logits、259 项零依赖单测、量化 CLI 回归 |
+| 端侧部署（ARM / 移动 GPU / NPU） | 未实现 | 仅保留 Backer 抽象与 profile 结构 |
 
 ---
 
@@ -94,15 +105,108 @@ cmake --build build-cuda --parallel 4
 
 ---
 
-## 一、DAG 执行体系
+## 推理链路
 
-### 1.1 为什么要图
+```text
+prompt ──▶ tokenizer ──▶ batch prefill（逐 token 前向，写 KV）──▶ logits
+                                    │
+                                    ▼
+                       sampler（greedy / top-k / temperature）
+                                    │
+                                    ▼
+                     decode loop：forward_token → 复用历史 KV → 采样
+```
+
+- **Prefill**：`MiniBatch` 对 prompt 的每个 token 依次 `forward_token`，把 K/V 写入缓存。当前没有批量矩阵化，所以 Prefill 与 Decode 吞吐同量级。
+- **Decode**：每步只处理新 token，历史 K/V 直接复用。
+- **采样**：`greedy`（temperature 0）、top-k + temperature、seed 固定可复现。
+
+---
+
+## 量化与 GGUF
+
+支持 F32 / Q8_0 / Q4_0 / Q4_1，量化权重以 `QuantizedTensor` 保存 block 级 scale，linear 在 CPU 侧反量化后计算（不重排为伪 F32 存储）。
+
+| 格式 | bits / 权重 | tiny 模型内存 | 相对 F32 |
+|---|---:|---:|---:|
+| F32 | 32 | 89,088 B | — |
+| Q8_0 | 8.5 | 32,544 B | -63.47% |
+| Q4_0 | 4.5 | 22,624 B | -74.60% |
+| Q4_1 | 5.0 | 24,704 B | -72.27% |
+
+Qwen2-0.5B 上把 F32 等效权重（2403.90 MB）换成 Q8_0 后为 1401.48 MB，降低 41.70%（1.72x）；GGUF 文件本身 506.5 MiB。
+
+量化引入的 logits 误差（tiny 配置，21 步取最大绝对误差）：
+
+| 格式 | 最大绝对误差 | 贪婪 token 一致 |
+|---|---:|---|
+| Q8_0 | 7.412e-4 | 是 |
+| Q4_0 | 1.308e-2 | 是 |
+| Q4_1 | 1.079e-2 | 是 |
+
+一个真实踩过的坑：Q4_0 的 scale 若用 `max(-x_min, x_max)` 而无符号处理，会与 llama.cpp 的 `-x_min` 取法产生系统性偏差；本实现按 `-min` 对齐，误差才对得上参考值。
+
+```bash
+./build/mini-llama generate --config models/tiny/model.json --model models/tiny/model.bin \
+  -p hello -n 16 --quant q4_0 --dump-logits artifacts/q4_0
+python3 scripts/test_quant_cli.py
+```
+
+---
+
+## KV Cache 两种模式
+
+| 模式 | 分配 | 适用 | 命令行 |
+|---|---|---|---|
+| 连续 | 按 `max_seq_len` 一次性预分配 | 长上下文跑满、对照基线 | `--kv-cache contiguous` |
+| Paged | 按块惰性分配，块大小 16 位置 | 短序列、内存受限 | `--kv-cache paged`（默认） |
+
+两种模式的 logits 逐位相同，切换不影响数值，只影响内存与少量索引开销。细节与实测见 [二、Paged KV 与内存管理](#二paged-kv-与内存管理)。
+
+---
+
+## 聊天与会话
+
+```bash
+./build/mini-llama run models/chat
+```
+
+- 多轮上下文；`/reset` 清空，`/exit` 退出
+- `RadixTree` 记录已计算的 prompt 前缀，命中则跳过重复前向
+- 上下文超限时截断，并调用 `PagedKvCache::Truncate` 回收整块、清零部分块的失效槽位，多轮对话不会随轮次线性吃内存
+
+---
+
+## 与 llama.cpp 的核心差异：三个方向
+
+这一章是项目的重点。llama.cpp 用 ggml cgraph + 后端调度器 + 大量编译期内核，工程成熟度和吞吐都远超本项目。因此这里的「差异」不是「更好」，而是**三个被独立设计、可单独验证的机制**，每条都给出实现边界与实测数据。
+
+```
+        ┌─────────────── GraphExecutor ───────────────┐
+        │  topology order / node executors / passes   │
+        └───────┬──────────────────────────┬──────────┘
+                │                          │
+        ┌───────▼────────┐        ┌────────▼─────────┐
+        │ MemoryManager  │        │ OperatorRegistry │
+        │ Arena + PagedKV│        │ + Backer + Tuner │
+        └───────┬────────┘        └────────┬─────────┘
+                │                          │
+        ┌───────▼──────────────────────────▼─────────┐
+        │        CPU (thread pool + SIMD) / CUDA     │
+        └────────────────────────────────────────────┘
+```
+
+**图决定算什么，内存管理器决定放哪，注册表决定用谁算。**
+
+### 一、DAG 执行体系
+
+#### 1.1 为什么要图
 
 逐层手写调用（`rms_norm → linear → rope → attention → ...`）能跑，但代价是：算子强耦合、Tensor 生命周期无法统一管理、无法做图级优化、换后端要改主流程。
 
-图把「算什么」和「怎么算」拆开：节点描述计算与依赖，执行器只负责按拓扑序调度，具体内核由注册表提供。
+图把「算什么」和「怎么算」拆开：节点描述计算与依赖，执行器只负责按拓扑序调度。
 
-### 1.2 数据结构
+#### 1.2 数据结构
 
 ```cpp
 struct GraphNode {
@@ -127,14 +231,14 @@ class OperatorGraph {
 
 核心约定：**节点描述计算，Tensor 描述数据，inputs 描述依赖**。执行器不认识算子数学，只认拓扑序和绑定的执行器。
 
-### 1.3 执行器如何拿到权重
+#### 1.3 执行器如何拿到权重
 
-`GraphExecutor` 提供两种绑定方式：
+`GraphExecutor` 支持两种绑定：
 
 1. 按 op 名查全局 `OperatorRegistry`（适合无状态算子）
 2. `SetNodeExecutor(node_id, fn)` 按节点 id 绑定闭包（适合需要层权重的节点）
 
-主链路用第二种。这一点很关键：如果只按 op 名索引，第 0 层和第 N 层的 `transformer_layer` 会互相覆盖——这是按名字分发的典型陷阱。
+主链路用第二种。这一点很关键：若只按 op 名索引，第 0 层和第 N 层的 `transformer_layer` 会互相覆盖——这是按名字分发的典型陷阱。
 
 ```cpp
 // src/forward.cc（CPU 路径）
@@ -151,7 +255,7 @@ executor.SetNodeExecutor("layer3", [&](const Tensor& in) {
 executor.Execute(graph, {"input"}, "logits", out);
 ```
 
-### 1.4 优化 Pass
+#### 1.4 优化 Pass
 
 | Pass | 行为 | 状态 |
 |---|---|---|
@@ -165,26 +269,24 @@ executor.Execute(graph, {"input"}, "logits", out);
 
 恒等折叠只处理真空算子，是因为早期版本把「单输入同形状」一律折叠，会把 `linear` 的真实计算也删掉——这类 pass 的难点不是遍历，而是**语义边界**。
 
-### 1.5 边界（必须说清）
+#### 1.5 边界
 
-- **图粒度是子层**：`embed / transformer_layer / logits`，不是逐算子。因此 §1.4 的融合 pass 在主链路 DAG 中没有可融对象，只在图层面对独立构造的图生效。
+- **粒度是子层**：`embed / transformer_layer / logits`，不是逐算子。因此融合 pass 在主链路 DAG 中没有可融对象，只在独立构造的图生效。
 - **每 token 重建图**，构图开销未单独测量。
 - **CUDA 路径未接入图调度**，仍是原有的 device 循环。
 
----
+### 二、Paged KV 与内存管理
 
-## 二、Paged KV 与内存管理
-
-推理过程有两类寿命完全不同的数据，混在一个分配器里就必然浪费：
+推理有两类寿命完全不同的数据，混在一个分配器里必然浪费：
 
 | 类型 | 生命周期 | 管理手段 |
 |---|---|---|
 | 临时 Tensor（attention scores / probs、FFN 中间量） | 单次算子调用 | `MemoryArena` + Buffer Reuse |
 | 推理状态（历史 K/V） | 跨 token 持续 | `PagedKvCache` + `KVBlockPool` |
 
-### 2.1 MemoryArena：短生命周期
+#### 2.1 MemoryArena：短生命周期
 
-Attention 的 scores / probs 每次调用都要一块，用完即弃。如果每次 `new/delete`，一是分配器成为热点，二是峰值不可控。
+Attention 的 scores / probs 每次调用都要一块，用完即弃。若每次 `new/delete`，分配器成为热点，峰值也不可控。
 
 ```cpp
 // src/forward.cc
@@ -196,14 +298,14 @@ ScopedArenaRegion probs(workspace, /*bytes=*/ n_heads * seq_len * sizeof(float))
 设计要点：
 
 - **LIFO / FIFO 两种回收策略**（`BufferReusePolicy`），只有容量足够的区域会被选中
-- **存活期间指针稳定**，可以安全传给并行 kernel
-- 统计口径区分 `LiveBytes` / `ReservedBytes` / `PeakBytes`（同时存活区域容量之和的峰值，而非单次最大分配）/ `ReuseCount`
+- **存活期间指针稳定**，可安全传给并行 kernel
+- 统计区分 `LiveBytes` / `ReservedBytes` / `PeakBytes`（同时存活区域容量之和的峰值，而非单次最大分配）/ `ReuseCount`
 
 实测：Qwen2-0.5B、`n_predict=32` 单次运行复用 **21,440** 次。
 
 > 未实现：基于 Tensor Lifetime Analysis **驱动**分配。`LifetimeAnalyzer` 目前只提供 Produce / Consume / LiveKeys 探针，能观测但不能约束分配策略。
 
-### 2.2 Paged KV：长生命周期
+#### 2.2 Paged KV：长生命周期
 
 **问题**：连续 KV 按 `max_seq_len` 预分配，而实际生成往往只有几十个 token。
 
@@ -213,7 +315,7 @@ Qwen2-0.5B Q8_0 的逻辑容量：
 2 (K+V) × 24 层 × 32768 位置 × 2 KV heads × 64 head_dim × 4 B ≈ 768 MiB
 ```
 
-只生成 32 个 token 时，其中 99.9% 是闲置的。
+只生成 32 个 token 时，其中 99.9% 闲置。
 
 **做法**：每层维护一张逻辑块表（block table），物理块首次被写入时才分配。
 
@@ -236,11 +338,11 @@ class PagedKvCache : public KvCache {   // 复用虚接口，Attention 无感知
 关键行为：
 
 - **按需分配**：`EnsureBlock` 只在首次写入某逻辑块时分配 K/V 数组
-- **引用计数**：为将来的块共享留出接口，当前为单序列独占
-- **截断回收**：聊天模式截断前缀时调用 `Truncate`，多轮对话不会随轮次线性增长
-- **池耗尽报错**：用户设了 `max_blocks` 上限时抛异常，而不是静默退化成连续 KV
+- **引用计数**：为将来的块共享留接口，当前为单序列独占
+- **截断回收**：聊天截断前缀时调用 `Truncate`，多轮对话不随轮次线性增长
+- **池耗尽报错**：设了 `max_blocks` 上限时抛异常，而不是静默退化成连续 KV
 
-### 2.3 实测 A/B
+#### 2.3 实测 A/B
 
 条件：Qwen2-0.5B-Instruct-Q8_0、`hello`、`n_predict=32`、16 线程、block size 16。
 
@@ -254,13 +356,13 @@ class PagedKvCache : public KvCache {   // 复用虚接口，Attention 无感知
 
 **为什么 KV 降了 99.90%，进程峰值只降 18.5%？**
 
-因为 KV 不是内存主体：权重常驻 1401.48 MiB（不可回收）、CUDA/运行时分配器保留、Attention 临时缓冲、激活值共同占了剩余的 3373 MiB。想进一步压峰值，必须先做权重 mmap 与激活值规划，而不是继续在 KV 上抠。
+因为 KV 不是内存主体：权重常驻 1401.48 MiB（不可回收）、运行时分配器保留、Attention 临时缓冲与激活值共同占了剩余部分。想继续压峰值，要先做权重 mmap 与激活值规划，而不是继续在 KV 上抠。
 
 **为什么 Decode 反而慢了 3.6%？**
 
-Paged 模式下每次读写多一次块表查找与间接寻址，而省下的是内存不是带宽。这组取舍很明确：**换内存，不换速度**。多轮波动区间重叠，因此不宣称性能提升。
+Paged 模式每次读写多一次块表查找与间接寻址，而省下的是内存不是带宽。这组取舍很明确：**换内存，不换速度**。多轮波动区间重叠，因此不宣称性能提升。
 
-### 2.4 边界
+#### 2.4 边界
 
 | 机制 | 状态 |
 |---|---|
@@ -270,13 +372,11 @@ Paged 模式下每次读写多一次块表查找与间接寻址，而省下的�
 | Prefix Cache（跨请求复用相同前缀 KV） | **未实现**（`radix_tree` 只记录 prompt 前缀，不共享 KV 块） |
 | CPU / GPU 分层与异步迁移 | **未实现**（`layered_cache` 仅接口原型） |
 
----
-
-## 三、Profile 驱动的 Auto-Tuning
+### 三、Profile 驱动的 Auto-Tuning
 
 问题：同一个算子有多个实现，运行时该选谁？
 
-### 3.1 三层结构
+#### 3.1 三层结构
 
 ```text
 OperatorRegistry  元数据（支持的后端 / DType）+ 执行器
@@ -286,14 +386,14 @@ Backer            一类执行后端的真实能力（是否编译进、显存�
 OperatorTuner     候选 Kernel 实测计时、按 profile 缓存选优
 ```
 
-### 3.2 实测计时，而非查表
+#### 3.2 实测计时，而非查表
 
 早期实现是「按注册时手填的 `estimated_ms` 取最小」，那不是 tuning，只是查常量表。现在：
 
 ```cpp
 double TimeMedianMs(fn, warmup = 1, samples = 5);   // steady_clock + 中位数
 KernelTuningResult Profile(op, profile, run);       // 逐候选采样，写回 measured_ms
-KernelTuningResult Plan(op, profile);               // 优先 measured_ms，结果按 (op, profile) 缓存
+KernelTuningResult Plan(op, profile);               // 优先 measured_ms，按 (op, profile) 缓存
 KernelTuningCandidate Choose(plan, profile, allowed_backends);  // 允许后端内取成本最低
 std::string FormatTuningTable(result);              // 输出候选表
 ```
@@ -309,7 +409,7 @@ op=bench-silu platform=cpu
 
 这个例子恰好说明为什么必须实测：该数据量下线程池调度开销压过并行收益，单线程快 3.3 倍。任何静态规则（「并行一定更快」）都会选错。`Plan()` 第二次调用命中缓存，返回 `from_cache = true`。
 
-### 3.3 注册表与后端选择
+#### 3.3 注册表与后端选择
 
 内置 9 个算子元数据，7 个注册了可执行 CPU 执行器：
 
@@ -328,9 +428,9 @@ op=bench-silu platform=cpu
 [measure] cpu backer dispatch rmsnorm(64): 1.53 us/call
 ```
 
-与直接调用 `RmsNorm` 的结果最大差异 < 1e-6，可确认执行器是真实计算。正因为单次分发约 1.5 µs，**主链路没有改成查表分发**——逐 token 推理每次多 1.5 µs 不划算。这也是本项目与「只要有 Registry 就该全走 Registry」的常见做法的取舍差异。
+与直接调用 `RmsNorm` 的结果最大差异 < 1e-6，可确认执行器是真实计算。正因为单次分发约 1.5 µs，**主链路没有改成查表分发**——逐 token 推理每次多 1.5 µs 不划算。这是与「只要有 Registry 就该全走 Registry」的常见做法的取舍差异。
 
-### 3.4 边界
+#### 3.4 边界
 
 | 能力 | 状态 |
 |---|---|
@@ -338,13 +438,11 @@ op=bench-silu platform=cpu
 | 按 `(op, hardware profile)` 缓存调优结果 | 已实现 |
 | 在允许后端集合内按成本选优 | 已实现 |
 | 按 **Tensor Shape / DType** 生成 profile 并分档调优 | **未实现**（当前 key 只有 op + 硬件） |
-| CUDA 候选 Kernel 参与实测（CUDA Event 计时、同步校验） | **未实现**（无 GPU 环境） |
-| H2D / D2H 传输成本与数据驻留状态纳入选择 | **未实现** |
-| `HardwareProfile::Detect()` 真实探测 CPU/GPU/NPU 能力 | **未实现**（当前固定返回 CPU profile） |
+| CUDA 候选参与实测（CUDA Event、同步校验） | **未实现**（无 GPU 环境） |
+| H2D / D2H 传输成本与数据驻留纳入选择 | **未实现** |
+| `HardwareProfile::Detect()` 真实探测 | **未实现**（固定返回 CPU profile） |
 
----
-
-## 三条主线如何串成 Runtime
+### 三条主线如何串成 Runtime
 
 ```text
    模型结构 ──▶ OperatorGraph ──▶ Optimize()（DCE / 去重 / 折叠 / 融合）
@@ -361,11 +459,11 @@ op=bench-silu platform=cpu
   PagedKvCache（跨 token 状态）    CPU SIMD / CUDA Kernel
 ```
 
-- 图决定**执行顺序**，因此 DCE 与融合能直接减少调用次数
+- 图决定**执行顺序**，DCE 与融合直接减少调用次数
 - 内存管理器按**生命周期**分层：Arena 管一次性，Paged KV 管跨 token
 - 注册表决定**每个节点用哪个 Kernel**，调优结果可缓存复用
 
-三者联动目前仍是「手工衔接」而非自动流水线：图执行器不会向内存管理器申请 Tensor 生命周期信息，Tuner 也不会根据图中节点的实际 shape 分档。这是本项目最明确的下一步（见路线图）。
+目前三者仍是「手工衔接」：执行器不向内存管理器申请 Tensor 生命周期，Tuner 也不会按图中节点的实际 shape 分档。这是最明确的下一步（见路线图）。
 
 ---
 
@@ -393,12 +491,12 @@ python3 scripts/compare_logits.py --cpp-dir artifacts/golden --py-dir artifacts/
 
 **259 通过 / 0 失败**，零第三方依赖，断言失败按用例隔离。覆盖 Tensor、算子、Forward、Sampler、Chat、Loader、Tokenizer、Batch、GGUF、量化、线程一致性、内存与 KV、计算图、Backend/Registry、Auto-Tuning。
 
-其中与三条主线直接相关的用例：
+与三条主线直接相关的用例：
 
 | 用例 | 验证内容 |
 |---|---|
 | `graph_*` | 拓扑序、DCE、去重、恒等折叠、融合、端到端优化 |
-| `memory_arena_*` | 活跃区域计数、聚合峰值、指针稳定、复用、禁用复用策略 |
+| `memory_arena_*` | 活跃区域、聚合峰值、指针稳定、复用、禁用复用策略 |
 | `paged_kv_*` | 按需分配、跨层跨块读写、截断回收、部分块清零、池耗尽 |
 | `cpu_backer_executes_real_rmsnorm` | 执行器数值等价 + 分发开销测量 |
 | `operator_tuner_*` | 实测计时、缓存命中、允许后端内选优 |
@@ -436,31 +534,7 @@ python3 scripts/test_golden.py          # golden 回归（CTest 集成）
 ./build/mini-llama bench models/chat -p hello -n 16 --seed 1 --threads 16 --kv-cache contiguous
 ```
 
-> Prefill 与 Decode 同量级，因为当前是逐 token 串行前向（`MiniBatch` 逐个调用 `forward_token`），不是批量矩阵化 Prefill。
-
----
-
-## 与 llama.cpp 的差异与取舍
-
-本项目不是 llama.cpp 的替代品，也没有与其做过同机对照基准。CPU 路径吞吐不在同一量级（缺少权重 mmap、批量 Prefill、AVX512 / f16 内核、NUMA 亲和）。下面只列**设计上主动不同的地方**及可复现结果。
-
-| 维度 | llama.cpp | 本项目 | 结果 |
-|---|---|---|---|
-| 图执行 | ggml cgraph + 后端调度器 | 自建 Graph IR + Executor，按节点绑定权重闭包 | 优化 pass 可单测；粒度为子层 |
-| KV Cache | 默认按序列预分配连续 KV | 连续 / Paged 双模式，Paged 为默认 | 32 token 时 KV 1.12 MiB（逻辑 768 MiB） |
-| 临时缓冲 | 图级 buffer 规划 + reuse | Attention 走 Arena，RAII 归还 | 单次运行复用 21,440 次，可观测 |
-| 算子选择 | 编译期派发为主 | Registry 元数据 + 实测计时选优 | 候选延迟表，按 profile 缓存 |
-| 量化格式 | 数十种（含 K/IQ quants） | F32 / Q8_0 / Q4_0 / Q4_1 | 覆盖窄，可读性换来的代价 |
-| 代码规模 | 十万行级 | 单层目录、零依赖、模块可单读 | 适合学习与实验，不适合生产 |
-
-**明确不如 llama.cpp 的地方**
-
-- 吞吐：逐 token 串行前向，无批量 Prefill
-- 内存：不做权重 mmap，峰值私有提交 3373.4 MiB
-- 后端：CUDA 未在 GPU 实测，无 Metal / Vulkan / 移动端
-- 健壮性：只覆盖单进程生成与聊天
-
-差异的价值不在于「比 llama.cpp 好」，而在于每条差异都能说清代价与收益：Paged KV 省 99.85% KV 内存、慢 3.6%；实测调优避免了「并行一定更快」的错误选择；图调度让优化 pass 可独立验证。
+> Prefill 与 Decode 同量级，因为当前是逐 token 串行前向，不是批量矩阵化 Prefill。
 
 ---
 
@@ -468,17 +542,17 @@ python3 scripts/test_golden.py          # golden 回归（CTest 集成）
 
 **限制**
 
-1. 图粒度是子层（embed / layer / logits），非逐算子；融合 pass 尚未作用于主链路
-2. 图执行器不向内存管理器传递 Tensor 生命周期，二者仍手工衔接
+1. 图粒度是子层，非逐算子；融合 pass 尚未作用于主链路
+2. 图执行器不向内存管理器传递 Tensor 生命周期，二者手工衔接
 3. `HardwareProfile::Detect()` 固定返回 CPU profile，Auto-Tuning 的硬件输入是常量
 4. 调优 profile 只含 op + 硬件，未按 Shape / DType 分档
-5. Paged KV 无 Copy-on-Write、无跨请求 KV 前缀共享
+5. Paged KV 无 Copy-on-Write，无跨请求 KV 前缀共享
 6. CUDA 全链路未在 GPU 实测；`metrics` 的 CUDA / fallback / H2D-D2H 计数未汇总进 benchmark 输出
 7. Prefill 未批量矩阵化；功耗与 J/Token 未测量
 
 **路线图（按优先级）**
 
-1. **Graph → Lifetime → Memory 闭环**：让 GraphExecutor 产出 Tensor 生命周期，驱动 Arena 分配与复用，把图优化与内存规划真正联动
+1. **Graph → Lifetime → Memory 闭环**：让 GraphExecutor 产出 Tensor 生命周期，驱动 Arena 分配与复用
 2. **图粒度下沉到算子级**，使 DCE / 融合 / 内存规划作用于主链路
 3. **Shape 级 Auto-Tuning**：profile 加入 shape / dtype，产出分档延迟表
 4. **Paged KV 扩展到多序列**：Prefix Cache + Copy-on-Write
