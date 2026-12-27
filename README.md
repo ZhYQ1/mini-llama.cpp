@@ -40,7 +40,7 @@
 | GGUF 加载 | 完成 | 元数据、张量表、量化权重映射，含越界与尾部字节校验 |
 | CPU 执行 | 完成 | 线程池 + AVX2 / NEON SIMD 派发 |
 | CUDA 执行 | 完成 | cuBLAS + 自定义量化 Kernel，GPU 权重驻留；需 `-DMINI_LLAMA_CUDA=ON` |
-| 量化格式 | 完成 | F32 / Q8_0 / Q4_0 / Q4_1 |
+| 量化格式 | 完成 | F32 / Q8_0 / Q4_0 / Q4_1 加载；Q8_0 / Q4_0 支持运行时量化 |
 | 连续 KV Cache | 完成 | 作为 Paged 模式的对照基线 |
 | Paged KV Cache | 完成 | 按需物理块分配、引用计数、截断回收，CLI 默认 |
 | Memory Arena | 完成 | 临时 Tensor 复用，LIFO / FIFO 策略，峰值与复用次数可观测 |
@@ -125,26 +125,25 @@ prompt ──▶ tokenizer ──▶ batch prefill（逐 token 前向，写 KV�
 
 ## 量化与 GGUF
 
-支持 F32 / Q8_0 / Q4_0 / Q4_1，量化权重以 `QuantizedTensor` 保存 block 级 scale，linear 在 CPU 侧反量化后计算（不重排为伪 F32 存储）。
+支持 F32 / Q8_0 / Q4_0 / Q4_1 四种权重格式。其中 **Q8_0 / Q4_0 可用 `--quant` 在运行时量化**；Q4_1 只支持从 GGUF 直接加载（`gguf_loader` + `Dequantize`），`--quant` 不接受 `q4_1`。量化权重以 `QuantizedTensor` 保存 block 级 scale，linear 在 CPU 侧反量化后计算，不重排成伪 F32 存储。
 
-| 格式 | bits / 权重 | tiny 模型内存 | 相对 F32 |
-|---|---:|---:|---:|
-| F32 | 32 | 89,088 B | — |
-| Q8_0 | 8.5 | 32,544 B | -63.47% |
-| Q4_0 | 4.5 | 22,624 B | -74.60% |
-| Q4_1 | 5.0 | 24,704 B | -72.27% |
+| 格式 | bits / 权重 | 加载 | 运行时量化 |
+|---|---:|---|---|
+| F32 | 32 | ✅ | — |
+| Q8_0 | 8.5 | ✅ | `--quant q8_0` |
+| Q4_0 | 4.5 | ✅ | `--quant q4_0` |
+| Q4_1 | 5.0 | ✅ | 不支持 |
 
-Qwen2-0.5B 上把 F32 等效权重（2403.90 MB）换成 Q8_0 后为 1401.48 MB，降低 41.70%（1.72x）；GGUF 文件本身 506.5 MiB。
+内存收益：tiny 模型（2 层、dim 32）张量总计 132,224 B；Qwen2-0.5B 上 F32 等效权重 2403.90 MB，Q8_0 后 1401.48 MB，降低 41.70%（1.72x），GGUF 文件 506.5 MiB。
 
-量化引入的 logits 误差（tiny 配置，21 步取最大绝对误差）：
+量化 logits 误差（tiny、prompt `hello`、16 token、对比 F32 Python 参考）：
 
-| 格式 | 最大绝对误差 | 贪婪 token 一致 |
-|---|---:|---|
-| Q8_0 | 7.412e-4 | 是 |
-| Q4_0 | 1.308e-2 | 是 |
-| Q4_1 | 1.079e-2 | 是 |
+| 格式 | 前 4 步最大绝对误差 | 21 步最大 |
+|---|---:|---:|
+| Q8_0 | 7.56e-4 | 1.08e-3 |
+| Q4_0 | 1.70e-2 | 2.72e-1 |
 
-一个真实踩过的坑：Q4_0 的 scale 若用 `max(-x_min, x_max)` 而无符号处理，会与 llama.cpp 的 `-x_min` 取法产生系统性偏差；本实现按 `-min` 对齐，误差才对得上参考值。
+Q4_0 的 21 步最大值偏大，不是权重精度本身的问题：量化后贪心路径在早期就与 F32 分叉，后续 step 的上下文已经不同，比较的就不再是同一段前向。判断权重精度损失要看前几步；Q8_0 的贪婪 token 序列与 F32 一致，Q4_0 不保证一致。
 
 ```bash
 ./build/mini-llama generate --config models/tiny/model.json --model models/tiny/model.bin \
