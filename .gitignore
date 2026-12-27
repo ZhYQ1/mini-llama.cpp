@@ -16,3 +16,6 @@ resume*.md
 # large model weights are downloaded, not committed
 # (models/tiny/* stays committed: it is the built-in test model)
 models/chat/*.gguf
+
+# local benchmark / golden-logits dumps
+artifacts/
